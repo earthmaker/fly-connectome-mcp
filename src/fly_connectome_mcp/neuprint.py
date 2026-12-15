@@ -39,9 +39,16 @@ mcp = FastMCP("neuprint")
 # --- read-only gate for custom Cypher -----------------------------------------
 _WRITE_KEYWORDS = re.compile(
     r"\b(CREATE|DELETE|DETACH|SET|MERGE|REMOVE|DROP|FOREACH|LOAD\s+CSV|"
-    r"CALL\s+(?:dbms|db\.create|apoc\.create|apoc\.merge))\b",
+    r"GRANT|DENY|REVOKE|TERMINATE|ALTER|START\s+DATABASE|STOP\s+DATABASE)\b",
     re.IGNORECASE,
 )
+# CALL is allowed only for subqueries (CALL { ... }) and a short list of read-only
+# procedures. Anything else (dbms.*, apoc.cypher.doIt, apoc.refactor.*, ...) is rejected.
+_CALL = re.compile(r"\bCALL\b\s*([^\s({]*(?:\s*\.\s*[^\s({]+)*)", re.IGNORECASE)
+_READ_PROCEDURES = {
+    "db.labels", "db.relationshiptypes", "db.propertykeys", "db.schema.visualization",
+    "db.schema.nodetypeproperties", "db.schema.reltypeproperties", "db.indexes",
+}
 
 
 def _cypher_scan_mask(cypher: str) -> str:
@@ -105,8 +112,21 @@ def _cypher_scan_mask(cypher: str) -> str:
 
 
 def _is_write_cypher(cypher: str) -> bool:
-    """True if a write keyword appears in code position. Execution always uses the original."""
-    return bool(_WRITE_KEYWORDS.search(_cypher_scan_mask(cypher)))
+    """True if the query must be rejected. Execution always uses the original string.
+
+    Rejected outright: unicode escapes (Cypher decodes \\uXXXX before lexing, so they could
+    smuggle a quote or a keyword past the scan) and bare carriage returns (Neo4j ends a
+    // comment at CR, the scanner at LF)."""
+    if "\\u" in cypher or "\\U" in cypher or "\r" in cypher:
+        return True
+    masked = _cypher_scan_mask(cypher)
+    if _WRITE_KEYWORDS.search(masked):
+        return True
+    for m in _CALL.finditer(masked):
+        name = re.sub(r"[\s`]", "", m.group(1)).lower()
+        if name and name not in _READ_PROCEDURES:
+            return True
+    return False
 
 
 def _lit(s: Any) -> str:
@@ -124,6 +144,16 @@ def _body_id(value: Any, arg: str, by_hint: bool = False) -> int:
             + ('If you meant a cell type name, also pass by="type". ' if by_hint else "")
             + "If you do not know the bodyId, look it up with find_neurons(pattern=...) first."
         ) from None
+
+
+def _bad_choice(name: str, value: Any, allowed: tuple) -> str | None:
+    if value not in allowed:
+        return f"{name}={value!r} is not valid: use one of {', '.join(repr(a) for a in allowed)}."
+    return None
+
+
+def _bad_limit(limit: int) -> str | None:
+    return None if int(limit) >= 1 else f"limit={limit} is not valid: use 1 or more."
 
 
 # Stable tags on the three connection_path queries, so fault-injection tests can pick
@@ -251,7 +281,7 @@ def list_datasets(dataset: str = "", show_rois: bool = False) -> str:
             f"* {dataset}",
             f"  uuid={meta.get('uuid', '')}  last-mod={meta.get('last-mod', 'unknown')}",
             f"  info: {meta.get('info', '')}",
-            f"  description: {desc[:600]}{'...' if len(desc) > 600 else ''}",
+            f"  description: {desc}",
             f"  {label}: {len(rois or [])}",
         ]
         for name in sorted(rois or []):
@@ -295,6 +325,8 @@ def find_neurons(
     - status: reconstruction status filter, e.g. 'Traced'
     - limit: maximum rows (default 50, largest pre+post first)
     Returns bodyId, type, instance, status, pre (output synapses), post (input synapses)."""
+    if _bad_limit(limit):
+        return _bad_limit(limit)
     if field not in ("type", "instance"):
         # Falling back to 'type' would silently answer a different question.
         return f"field={field!r} is not a searchable column: use 'type' or 'instance'."
@@ -302,6 +334,8 @@ def find_neurons(
     where = [f"{col} =~ {_lit('(?i)' + pattern)}"]
     if status:
         where.append(f"n.status = {_lit(status)}")
+    if roi and "\\" in roi:
+        return f"roi={roi!r} is not a valid ROI name (backslashes are not allowed)."
     if roi:
         # An ROI is a property name, not a value. Double any backtick so the identifier
         # cannot be closed early, and parenthesise so an injected OR cannot escape the AND.
@@ -347,6 +381,10 @@ def neuron_connections(
     - min_weight: minimum synapses per connection (default 3, drops weak noise)
     - limit: maximum partners
     Returns partner bodyId, type, instance and weight (synapse count)."""
+    bad = (_bad_choice("direction", direction, ("downstream", "upstream"))
+           or _bad_choice("by", by, ("bodyId", "type")) or _bad_limit(limit))
+    if bad:
+        return bad
     if by == "type":
         src = f"a.type = {_lit(neuron)}"
     else:
@@ -400,6 +438,10 @@ def connection_path(
       ties by bodyId.
     The three queries run in parallel. If one fails, the others are still reported and the
     failed section says "query failed" with the reason. Do not read that as 0 connections."""
+    bad = (_bad_choice("by", by, ("type", "bodyId")) or _bad_choice("max_hops", int(max_hops), (1, 2))
+           or _bad_limit(limit))
+    if bad:
+        return bad
     if by == "bodyId":
         s = f"a.bodyId = {_body_id(source, 'source', by_hint=True)}"
         t = f"b.bodyId = {_body_id(target, 'target', by_hint=True)}"
@@ -452,7 +494,8 @@ def connection_path(
 
     # If every query failed there is no answer at all: raise instead of returning text
     # that reads like one.
-    if derr and (not two_hop or (ierr and oerr)):
+    # A 2-hop result needs both halves, so one failed half plus a failed 1-hop leaves nothing.
+    if derr and (not two_hop or ierr or oerr):
         raise _abstain("run any neuPrint path query", derr)
     if derr:
         out.append(f"\n[1-hop direct] query failed, no verdict (not an absence): {derr}")
@@ -504,6 +547,9 @@ def common_partners(
     - direction: 'downstream' (shared targets) or 'upstream' (shared inputs)
     - min_sources: report a partner only if at least this many input neurons connect to it
     Returns partner bodyId/type, n_sources (how many inputs connect) and total weight."""
+    bad = _bad_choice("direction", direction, ("downstream", "upstream")) or _bad_limit(limit)
+    if bad:
+        return bad
     ids = [_body_id(x, "body_ids") for x in re.split(r"[,\s]+", body_ids.strip()) if x]
     id_list = "[" + ",".join(str(i) for i in ids) + "]"
     if direction == "upstream":
@@ -560,8 +606,8 @@ def neuron_rois(body_id: str, dataset: str = "") -> str:
     out = [f"bodyId={body_id}  type={r.get('type')}  instance={r.get('instance')}"]
 
     n_pre, n_post = r.get("pre"), r.get("post")
-    s_pre = sum((c or {}).get("pre", 0) for c in info.values())
-    s_post = sum((c or {}).get("post", 0) for c in info.values())
+    s_pre = sum((c or {}).get("pre") or 0 for c in info.values())
+    s_post = sum((c or {}).get("post") or 0 for c in info.values())
     out.append(
         f"Total synapses (neuron properties n.pre/n.post): "
         f"pre={n_pre if n_pre is not None else 'unknown'}  "
@@ -575,12 +621,13 @@ def neuron_rois(body_id: str, dataset: str = "") -> str:
         f"their children (EB, PB) again. Row sums are {' / '.join(ratio)} the totals above."
     )
 
-    ranked = sorted(
-        info.items(), key=lambda kv: (kv[1].get("pre", 0) + kv[1].get("post", 0)), reverse=True
-    )
+    def _n(c, k):
+        return (c or {}).get(k) or 0
+
+    ranked = sorted(info.items(), key=lambda kv: _n(kv[1], "pre") + _n(kv[1], "post"), reverse=True)
     out.append("Synapses per ROI (pre=output, post=input):")
     for roi, c in ranked:
-        out.append(f"  {roi:<24} pre={c.get('pre', 0):>5}  post={c.get('post', 0):>5}")
+        out.append(f"  {roi:<24} pre={_n(c, 'pre'):>5}  post={_n(c, 'post'):>5}")
     return "\n".join(out)
 
 

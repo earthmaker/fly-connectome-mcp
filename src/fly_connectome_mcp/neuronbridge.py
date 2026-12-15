@@ -31,7 +31,9 @@ Pitfalls confirmed against data version v3_10_0:
 from __future__ import annotations
 
 import re
+import threading
 import time
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
@@ -46,6 +48,12 @@ mcp = FastMCP("neuronbridge")
 _S = requests.Session()
 _S.headers["User-Agent"] = f"fly-connectome-mcp/{__version__} (read-only)"
 _CACHE: dict[str, Any] = {}
+# Match result files are large (hundreds of KB each). Keep only the most recent ones so a
+# long-running server does not grow without bound.
+_META_CACHE: "OrderedDict[str, Any]" = OrderedDict()
+_META_CACHE_MAX = 64
+_LOCK = threading.Lock()
+_VERSION_TTL = 6 * 3600  # re-read current.txt so a new data release is picked up
 
 # EM dataset alias -> substring of libraryName (case-insensitive)
 _EM_ALIAS = {
@@ -60,6 +68,37 @@ _EM_ALIAS = {
     "vnc0.5": "FlyEM_VNC_v0.5",
 }
 _SPLIT_RE = re.compile(r"^(SS|IS|MB|OL|LH|SM|DN)\d+", re.I)
+_LINE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+_GENDER = {"": "", "m": "m", "male": "m", "f": "f", "female": "f"}
+_AREA = {"": "", "brain": "Brain", "vnc": "VNC"}
+_LIBRARY = ("all", "split", "gen1")
+
+
+class _BadArg(ValueError):
+    pass
+
+
+def _check(gender: str = "", library: str = "all", area: str = "", top: int | None = None) -> tuple[str, str]:
+    """Validate filter values. An invalid filter value would otherwise give an empty result
+    that reads like "no matches"."""
+    g = _GENDER.get((gender or "").strip().lower())
+    if g is None:
+        raise _BadArg(f"gender={gender!r} is not valid: use 'm' or 'f' (or leave empty).")
+    if library not in _LIBRARY:
+        raise _BadArg(f"library={library!r} is not valid: use one of {', '.join(_LIBRARY)}.")
+    a = _AREA.get((area or "").strip().lower())
+    if a is None:
+        raise _BadArg(f"area={area!r} is not valid: use 'Brain' or 'VNC' (or leave empty).")
+    if top is not None and top < 1:
+        raise _BadArg(f"top={top} is not valid: use 1 or more.")
+    return g, a
+
+
+def _check_line(line: str) -> str:
+    nm = (line or "").strip()
+    if not _LINE_RE.match(nm) or ".." in nm:
+        raise _BadArg(f"{line!r} is not a driver line name (e.g. R68B06, VT022290, SS46709).")
+    return nm
 
 
 # ---------------------------------------------------------------------------
@@ -73,8 +112,8 @@ def _get_retry(url: str, timeout: int = 60, tries: int = 3) -> requests.Response
         try:
             return _S.get(url, timeout=timeout)
         except requests.exceptions.ConnectionError as e:
+            # Do not close the shared Session here: other worker threads are using it.
             last = e
-            _S.close()
             time.sleep(0.5 * (i + 1))
     raise last  # type: ignore[misc]
 
@@ -86,30 +125,46 @@ def _abstain(src: str, e: Exception) -> RuntimeError:
 
 
 def _version() -> str:
-    if "ver" not in _CACHE:
-        r = _S.get(f"{BUCKET}/current.txt", timeout=30)
+    now = time.time()
+    if "ver" not in _CACHE or now - _CACHE.get("ver_at", 0) > _VERSION_TTL:
+        r = _get_retry(f"{BUCKET}/current.txt", timeout=30)
         r.raise_for_status()
-        _CACHE["ver"] = r.text.strip()
+        ver = r.text.strip()
+        with _LOCK:
+            if _CACHE.get("ver") not in (None, ver):  # new release: drop everything from the old one
+                _META_CACHE.clear()
+                _CACHE.pop("config", None)
+            _CACHE["ver"], _CACHE["ver_at"] = ver, now
     return _CACHE["ver"]
 
 
 def _meta(path: str) -> dict | None:
     """metadata/<path> as JSON; None on 404 (absence and error are kept apart)."""
-    key = f"meta:{path}"
-    if key in _CACHE:
-        return _CACHE[key]
+    with _LOCK:
+        if path in _META_CACHE:
+            _META_CACHE.move_to_end(path)
+            return _META_CACHE[path]
     r = _get_retry(f"{BUCKET}/{_version()}/metadata/{path}", timeout=90)
     if r.status_code == 404:
-        _CACHE[key] = None
-        return None
-    r.raise_for_status()
-    _CACHE[key] = r.json()
-    return _CACHE[key]
+        val = None
+    else:
+        r.raise_for_status()
+        val = r.json()
+    with _LOCK:
+        _META_CACHE[path] = val
+        while len(_META_CACHE) > _META_CACHE_MAX:
+            _META_CACHE.popitem(last=False)
+    return val
+
+
+def _clear_cache() -> None:
+    _CACHE.clear()
+    _META_CACHE.clear()
 
 
 def _config() -> dict:
     if "config" not in _CACHE:
-        r = _S.get(f"{BUCKET}/{_version()}/config.json", timeout=30)
+        r = _get_retry(f"{BUCKET}/{_version()}/config.json", timeout=30)
         r.raise_for_status()
         _CACHE["config"] = r.json()
     return _CACHE["config"]
@@ -121,7 +176,11 @@ def _thumb(files: dict) -> str:
     rel = (files or {}).get("CDMThumbnail")
     if not store or not rel:
         return ""
-    pref = _config().get("stores", {}).get(store, {}).get("prefixes", {}).get("CDMThumbnail", "")
+    try:
+        cfg = _config()
+    except requests.RequestException:
+        return "(thumbnail URL unavailable: config.json could not be read)"
+    pref = cfg.get("stores", {}).get(store, {}).get("prefixes", {}).get("CDMThumbnail", "")
     return pref + rel
 
 
@@ -135,7 +194,7 @@ def _match_dataset(lib: str, dataset: str) -> bool:
 def _body_entries(body_id: str, dataset: str) -> tuple[list[dict], str | None]:
     """by_body lookup -> (entries filtered by dataset, message). A message explains 0 entries."""
     bid = str(body_id).strip()
-    if not bid.isdigit():
+    if not (bid.isascii() and bid.isdigit()):
         return [], f"bodyId must be an integer: {body_id!r}"
     d = _meta(f"by_body/{bid}.json")
     if d is None:
@@ -168,13 +227,24 @@ def _avail(lib: str, name: str) -> str:
     return "-"
 
 
+def _filter_samples(rows: list[dict], gender: str, library: str) -> list[dict]:
+    """Filter SAMPLES before ranking lines. Filtering after de-duplication would drop a line
+    whose best sample is the wrong sex even when it has a good sample of the right sex."""
+    if gender:
+        rows = [x for x in rows if (x.get("image") or {}).get("gender") == gender]
+    if library != "all":
+        rows = [x for x in rows if _lib_class((x.get("image") or {}).get("libraryName", ""),
+                                              (x.get("image") or {}).get("publishedName")) == library]
+    return rows
+
+
 def _dedupe_by_line(results: list[dict], score_key: str, reverse: bool) -> list[dict]:
     """Keep the best sample per line and rank lines, not samples."""
     best: dict[str, dict] = {}
     for x in results:
-        nm = x.get("image", {}).get("publishedName", "")
+        nm = (x.get("image") or {}).get("publishedName")
         sc = x.get(score_key)
-        if sc is None:
+        if sc is None or not nm:
             continue
         if nm not in best or (sc > best[nm][score_key] if reverse else sc < best[nm][score_key]):
             best[nm] = x
@@ -214,6 +284,8 @@ def nb_status() -> str:
     out.append("")
     out.append("Head of DATA_NOTES.md:")
     out.append(notes[:1200])
+    if len(notes) > 1200:
+        out.append(f"... (first 1,200 of {len(notes):,} characters; full notes at {BUCKET}/{ver}/DATA_NOTES.md)")
     return "\n".join(out)
 
 
@@ -228,6 +300,7 @@ def resolve_body(body_id: str, dataset: str = "") -> str:
     Returns library, publishedName, cell type, area, sex, and whether CDS/PPPM results exist.
     - body_id: integer string, e.g. "11581", "636798093"
     - dataset: alias or libraryName substring; empty = all"""
+    body_id = str(body_id).strip()
     try:
         res, err = _body_entries(body_id, dataset)
     except requests.RequestException as e:
@@ -303,18 +376,18 @@ def em_to_lm(
     if method not in ("cds", "pppm"):
         return "method must be cds or pppm."
     try:
+        gender, _ = _check(gender, library, top=top)
+    except _BadArg as e:
+        return str(e)
+    body_id = str(body_id).strip()
+    try:
         rows, em, err = _em_to_lm_rows(body_id, dataset, method)
     except requests.RequestException as e:
         raise _abstain("NeuronBridge", e) from e
     if err:
         return err
     score_key = "pppmScore" if method == "pppm" else "normalizedScore"
-    lines = _dedupe_by_line(rows, score_key, reverse=True)
-    if gender:
-        lines = [x for x in lines if x.get("image", {}).get("gender") == gender]
-    if library != "all":
-        lines = [x for x in lines
-                 if _lib_class(x["image"].get("libraryName", ""), x["image"].get("publishedName")) == library]
+    lines = _dedupe_by_line(_filter_samples(rows, gender, library), score_key, reverse=True)
     if min_score:
         lines = [x for x in lines if x[score_key] >= min_score]
     total = len(lines)
@@ -345,6 +418,9 @@ def rank_of_lines(body_id: str, dataset: str, lines: str, method: str = "cds") -
     - lines: comma-separated, e.g. "R68B06,VT022290,SS46709"
     Returns line, rank/total and score, or that the line is absent from the list."""
     method = method.lower()
+    if method not in ("cds", "pppm"):
+        return "method must be cds or pppm."
+    body_id = str(body_id).strip()
     try:
         rows, em, err = _em_to_lm_rows(body_id, dataset, method)
     except requests.RequestException as e:
@@ -353,7 +429,7 @@ def rank_of_lines(body_id: str, dataset: str, lines: str, method: str = "cds") -
         return err
     score_key = "pppmScore" if method == "pppm" else "normalizedScore"
     ranked = _dedupe_by_line(rows, score_key, reverse=True)
-    idx = {x["image"]["publishedName"]: (i + 1, x[score_key]) for i, x in enumerate(ranked)}
+    idx = {x["image"]["publishedName"]: (i + 1, x[score_key]) for i, x in enumerate(ranked)}  # names guaranteed by _dedupe_by_line
     out = [f"{em['libraryName']} {em['publishedName']} - ranked among {len(ranked)} "
            f"{method.upper()} lines (data {_version()})"]
     for nm in [s.strip() for s in lines.split(",") if s.strip()]:
@@ -376,7 +452,11 @@ def batch_em_to_lm(body_ids: str, dataset: str, top: int = 3, library: str = "al
     Failed ids are listed with their reasons ABOVE the table, so a partial result is never
     presented as complete. Columns: bodyId, type, rank, line, score, library, availability,
     sex, line count. The table is TSV and pastes straight into a spreadsheet."""
-    ids = [s for s in re.split(r"[\s,;]+", body_ids.strip()) if s]
+    try:
+        gender, _ = _check(gender, library, top=top)
+    except _BadArg as e:
+        return str(e)
+    ids = list(dict.fromkeys(s for s in re.split(r"[\s,;]+", body_ids.strip()) if s))  # dedupe, keep order
     if not ids:
         return "body_ids is empty."
     if len(ids) > 300:
@@ -388,12 +468,7 @@ def batch_em_to_lm(body_ids: str, dataset: str, top: int = 3, library: str = "al
             rows, em, err = _em_to_lm_rows(bid, dataset, "cds")
             if err:
                 return bid, None, err
-            lines = _dedupe_by_line(rows, score_key, reverse=True)
-            if gender:
-                lines = [x for x in lines if x["image"].get("gender") == gender]
-            if library != "all":
-                lines = [x for x in lines
-                         if _lib_class(x["image"].get("libraryName", ""), x["image"].get("publishedName")) == library]
+            lines = _dedupe_by_line(_filter_samples(rows, gender, library), score_key, reverse=True)
             return bid, (em, len(lines), lines[:top]), None
         except (requests.RequestException, RuntimeError) as e:
             return bid, None, f"No verdict (not an absence): {type(e).__name__}: {e}"
@@ -404,10 +479,16 @@ def batch_em_to_lm(body_ids: str, dataset: str, top: int = 3, library: str = "al
     if fails and len(fails) == len(ids) and all(e.startswith("No verdict") for _, e in fails):
         raise RuntimeError(f"No verdict: no NeuronBridge lookup in the batch succeeded "
                            f"(this is not an absence): {fails[0][1]}")
+    try:
+        ver = _version()
+    except requests.RequestException as e:
+        raise _abstain("NeuronBridge", e) from e
     out = [f"Batch EM->LM: {len(ids)} requested, {len(ids) - len(fails)} ok, {len(fails)} failed "
-           f"(dataset={dataset}, data {_version()})"]
+           f"(dataset={dataset}, data {ver})"]
     for b, e in fails:
         out.append(f"FAILED {b}: {e}")
+    if any(r and r[2] and r[2][0][score_key] >= 50000 for _, r, _e in results):
+        out.append("Note: 50000 is the CDM saturation ceiling; order among saturated lines is meaningless.")
     out.append("bodyId\ttype\trank\tline\tscore\tlibrary\tavailability\tsex\tn_lines")
     for b, r, e in results:
         if e:
@@ -432,7 +513,11 @@ def split_line_info(line: str, area: str = "") -> str:
     area (Brain/VNC), sex, slideCode, library and thumbnail URL. Use it to see which areas
     a line has samples for, whether it is IS (not a stock) or SS, and where the images are.
     AD/DBD hemidrivers and stock numbers are not here: use split_availability."""
-    nm = line.strip()
+    try:
+        nm = _check_line(line)
+        _, area = _check(area=area)
+    except _BadArg as e:
+        return str(e)
     try:
         d = _meta(f"by_line/{nm}.json")
     except requests.RequestException as e:
@@ -457,9 +542,20 @@ def lm_to_em(line: str, area: str = "", dataset: str = "", top: int = 20, max_im
     CDS results of each of the line's sample images and ranks EM bodies by their best score.
     - area: "Brain" or "VNC" (recommended: brain and VNC use different alignment spaces)
     - dataset: filter by EM alias, e.g. "manc"; empty = all
-    - max_images: one request per sample image; defaults to 8 (the header states the total)
+    - max_images: one request per sample image; defaults to 8 (the header states the total).
+      Samples are taken in the order NeuronBridge lists them, not by quality, so a low
+      max_images can miss the best match; raise it when the line has many samples.
     Returns EM library, publishedName, type, score and which sample produced it."""
-    nm = line.strip()
+    try:
+        nm = _check_line(line)
+        _, area = _check(area=area, top=top)
+    except _BadArg as e:
+        return str(e)
+    if max_images < 1:
+        return f"max_images={max_images} is not valid: use 1 or more."
+    if dataset and dataset.lower() not in _EM_ALIAS and "_" not in dataset:
+        return (f"dataset={dataset!r} is not a known alias ({', '.join(_EM_ALIAS)}) "
+                f"or a libraryName substring such as FlyEM_MANC.")
     try:
         d = _meta(f"by_line/{nm}.json")
         if d is None:
@@ -483,7 +579,7 @@ def lm_to_em(line: str, area: str = "", dataset: str = "", top: int = 20, max_im
                 emi = x.get("image", {})
                 if dataset and not _match_dataset(emi.get("libraryName", ""), dataset):
                     continue
-                k = emi.get("publishedName")
+                k = (emi.get("libraryName"), emi.get("publishedName"))
                 sc = x.get("normalizedScore") or 0
                 if k not in best or sc > best[k]["score"]:
                     best[k] = {"score": sc, "em": emi, "from": im.get("slideCode"), "px": x.get("matchingPixels")}
@@ -495,7 +591,7 @@ def lm_to_em(line: str, area: str = "", dataset: str = "", top: int = 20, max_im
            f"{', dataset=' + dataset if dataset else ''} (data {_version()})"]
     for i, v in enumerate(ranked[:top], 1):
         e = v["em"]
-        out.append(f"{i} | {e.get('publishedName')} | type={e.get('neuronType') or '-'} | {v['score']:.0f} | "
+        out.append(f"{i} | {e.get('libraryName')} | {e.get('publishedName')} | type={e.get('neuronType') or '-'} | {v['score']:.0f} | "
                    f"px={v['px']} | sample {v['from']} | {_thumb(e.get('files', {})) or '-'}")
     if len(imgs) > len(used):
         out.append(f"Note: {len(imgs) - len(used)} samples were not examined; raise max_images to include them.")
@@ -513,7 +609,7 @@ def lm_to_em(line: str, area: str = "", dataset: str = "", top: int = 20, max_im
 _SPLITGAL4_VIEW = "https://splitgal4.janelia.org/cgi-bin/view_splitgal4_imagery.cgi"
 _RAW_SUMMARY = "https://flylight-raw.janelia.org/cgi-bin/raw_summary.cgi"
 _HEMI_RE = re.compile(r"\b(AD|DBD)\s+(R\d{2}[A-H]\d{2}|VT\d{6}|[A-Za-z0-9_.-]+?)\s*-\s*(p65AD|ZpG)", re.I)
-_GENO_RE = re.compile(r"Genotype\s+(.+?)\s+(?:Projections|Fly Core|$)", re.I)
+_GENO_RE = re.compile(r"Genotype\s+(.+?)\s+(?:Projections|Fly Core|Grade|$)", re.I)
 _CHADO = dict(host="chado.flybase.org", dbname="flybase", user="flybase")
 _TAG_RE = re.compile(r"<[^>]+>")
 
@@ -528,7 +624,7 @@ def _resolve_hemidrivers(line: str) -> tuple[dict | None, str]:
         r = _S.get(_SPLITGAL4_VIEW, params={"line": line}, timeout=60)
         t = _page_text(r)
         src = "splitgal4.janelia.org (curated)"
-        if "not a valid line" in t or r.status_code != 200:
+        if r.status_code != 200 or not ({"AD", "DBD"} <= {m.group(1).upper() for m in _HEMI_RE.finditer(t)}):
             r = _S.post(_RAW_SUMMARY, files={"line": (None, line), "lines": (None, line),
                                              "line_count": (None, "1"), "_gsearch": (None, "Search")},
                         timeout=90)
@@ -544,12 +640,16 @@ def _resolve_hemidrivers(line: str) -> tuple[dict | None, str]:
     return {"ad": found["AD"], "dbd": found["DBD"], "genotype": g.group(1) if g else "", "source": src}, ""
 
 
-def _chado_stocks(*needles: str, limit: int = 20) -> list[tuple[str, str, str]]:
+def _chado_stocks(*needles: str, exclude: str = "", limit: int = 20) -> list[tuple[str, str, str]]:
     """Stocks whose genotype contains all needles -> [(center, number, genotype)].
     Raises ImportError if psycopg2 is not installed (optional extra `[stocks]`)."""
     import psycopg2
 
     cond = " AND ".join("gt.uniquename ILIKE %s" for _ in needles)
+    params = [f"%{n}%" for n in needles]
+    if exclude:  # filter in SQL, so the row limit applies after excluding combined stocks
+        cond += " AND gt.uniquename NOT ILIKE %s"
+        params.append(f"%{exclude}%")
     sql = f"""
         SELECT COALESCE(sc.uniquename, '?') AS center, s.name, gt.uniquename
         FROM genotype gt
@@ -563,7 +663,7 @@ def _chado_stocks(*needles: str, limit: int = 20) -> list[tuple[str, str, str]]:
     try:
         cur = conn.cursor()
         cur.execute("SET statement_timeout = 30000")
-        cur.execute(sql, tuple(f"%{n}%" for n in needles) + (limit,))
+        cur.execute(sql, tuple(params) + (limit,))
         return [(c.replace("Bloomington Drosophila Stock Center", "BDSC"), n, g) for c, n, g in cur.fetchall()]
     finally:
         conn.close()
@@ -582,17 +682,20 @@ def split_availability(line: str) -> str:
     stock center by SS code. IS lines are screen combinations, so having no combined stock
     is expected: obtain the two fragments and cross them.
     Stock lookup needs the optional extra: pip install "fly-connectome-mcp[stocks]"."""
-    nm = line.strip()
+    try:
+        nm = _check_line(line)
+    except _BadArg as e:
+        return str(e)
     h, why = _resolve_hemidrivers(nm)
     if h is None:
         return why
     out = [f"{nm} - AD {h['ad']} / DBD {h['dbd']}  (source {h['source']})"]
     if h["genotype"]:
-        out.append(f"  Janelia genotype: {h['genotype'][:160]}")
+        out.append(f"  Janelia genotype: {h['genotype']}")
     try:
         combo = _chado_stocks(f"{h['ad']}-p65.AD", f"{h['dbd']}-GAL4.DBD")
-        ad_only = [s for s in _chado_stocks(f"{h['ad']}-p65.AD") if "GAL4.DBD" not in s[2]]
-        dbd_only = [s for s in _chado_stocks(f"{h['dbd']}-GAL4.DBD") if "p65.AD" not in s[2]]
+        ad_only = _chado_stocks(f"{h['ad']}-p65.AD", exclude="GAL4.DBD")
+        dbd_only = _chado_stocks(f"{h['dbd']}-GAL4.DBD", exclude="p65.AD")
     except ImportError:
         return "\n".join(out + ['  Stocks: no verdict (not an absence): psycopg2 is not installed. '
                                 'Install with pip install "fly-connectome-mcp[stocks]".'])
@@ -600,7 +703,10 @@ def split_availability(line: str) -> str:
         return "\n".join(out + [f"  Stocks: no verdict (not an absence): Chado lookup failed {type(e).__name__}: {e}"])
 
     def fmt(rows):
-        return [f"    [{c}] #{n}  {g}" for c, n, g in rows] or ["    (not found in Chado)"]
+        out_rows = [f"    [{c}] #{n}  {g}" for c, n, g in rows] or ["    (not found in Chado)"]
+        if len(rows) >= 20:
+            out_rows.append("    (first 20 shown; there may be more)")
+        return out_rows
 
     out.append(f"  Combined stocks (AD+DBD together): {len(combo)}")
     out += fmt(combo)

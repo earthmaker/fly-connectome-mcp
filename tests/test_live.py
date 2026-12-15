@@ -83,3 +83,29 @@ def test_split_availability_curated():
     out = NB.split_availability("SS47261")
     assert "AD VT008153 / DBD VT029570" in out
     assert "#87456" in out
+
+
+@needs_token
+def test_list_datasets_reads_real_keys():
+    out = NP.list_datasets(dataset="hemibrain:v1.2.1")
+    assert "uuid=31597d95bd844060b0ccc928a1a8a0a4" in out
+    assert "last-mod=2020-12-05 21:53:59" in out
+    assert "(all 230 ROIs: show_rois=True)" in out
+
+
+def test_rank_of_lines():
+    out = NB.rank_of_lines("11581", "manc", "R68B06,VT022290,SS46709")
+    assert "SS46709: rank 1 /" in out
+    assert "VT022290: not in the list" in out
+
+
+def test_lm_to_em_reverse():
+    out = NB.lm_to_em("R68B06", area="VNC", dataset="manc", top=5, max_images=3)
+    assert "used 3 of" in out and "samples were not examined" in out
+
+
+def test_split_availability_raw_site_and_missing_line():
+    pytest.importorskip("psycopg2")
+    out = NB.split_availability("SS46709")
+    assert "flylight-raw" in out and "AD VT028320 / DBD VT008176" in out
+    assert "cannot determine" in NB.split_availability("SS99999")

@@ -24,6 +24,16 @@ WRITE_FORMS = [
     "MATCH (n:Neuron) WHERE n.type='x' SET n.instance='DELETE' RETURN n",
     # block comments do not nest in Neo4j; counting nesting would let this through
     "/* a /* b */ DELETE n */ MATCH (n) RETURN n",
+    # Neo4j ends a // comment at a bare CR
+    "MATCH (n) // x\rDELETE n",
+    # unicode escapes are decoded before lexing
+    "MATCH (n) WHERE n.type='\\u0027 DELETE n' RETURN n",
+    # procedures other than the read-only allowlist, however they are spelled
+    "CALL `dbms`.procedures()",
+    "CALL db . createLabel('x')",
+    "CALL apoc.cypher.doIt('CREATE (:X)', {})",
+    "CALL apoc.periodic.iterate('MATCH (n) RETURN n', 'DELETE n', {})",
+    "GRANT ROLE reader TO someone",
 ]
 
 READ_FORMS = [
@@ -33,6 +43,7 @@ READ_FORMS = [
     "MATCH (n:Neuron) /* SET MERGE DROP */ RETURN n.bodyId LIMIT 1",
     "MATCH (n:Neuron) WHERE n.instance =~ '(?i).*set.*' RETURN n LIMIT 1",
     "CALL db.labels() YIELD label RETURN label LIMIT 20",
+    "MATCH (n:Neuron) CALL { WITH n RETURN n.bodyId AS b } RETURN b LIMIT 1",
     "MATCH (n:Neuron) WHERE n.`b'1(R)` = true RETURN n.bodyId LIMIT 1",
 ]
 
@@ -146,3 +157,73 @@ def test_list_datasets_network_error_raises(monkeypatch):
     monkeypatch.setattr(S.requests, "get", boom)
     with pytest.raises(RuntimeError, match="No verdict"):
         S.list_datasets()
+
+
+def test_path_zero_is_printed_as_zero_not_failure(monkeypatch):
+    monkeypatch.setattr(S, "_cypher", lambda q, ds: [])
+    out = S.connection_path("EPG", "NoSuchType")
+    assert "[1-hop direct] 0" in out and "[2-hop intermediates] 0" in out
+    assert "query failed" not in out
+
+
+def test_connection_direction_arrow(monkeypatch):
+    seen = []
+    monkeypatch.setattr(S, "_cypher", lambda q, ds: seen.append(q) or [
+        {"bodyId": 2, "type": "T", "instance": "T_R", "weight": 5}])
+    assert "<- inputs" in S.neuron_connections("1", direction="upstream")
+    assert "(b:Neuron)-[w:ConnectsTo]->(a:Neuron)" in seen[-1]
+    assert "-> targets" in S.neuron_connections("1")
+    assert "(a:Neuron)-[w:ConnectsTo]->(b:Neuron)" in seen[-1]
+
+
+def test_common_partners_query_and_format(monkeypatch):
+    seen = []
+    monkeypatch.setattr(S, "_cypher", lambda q, ds: seen.append(q) or [
+        {"bodyId": 9, "type": "ExR6", "n_sources": 3, "total": 404}])
+    out = S.common_partners("1, 2,3")
+    assert "a.bodyId IN [1,2,3]" in seen[0] and "count(DISTINCT a)" in seen[0]
+    assert "of 3 inputs" in out and "n=3" in out
+    with pytest.raises(ValueError, match="bodyId"):
+        S.common_partners("EPG,123")
+
+
+def test_custom_cypher_row_cap_and_empty(monkeypatch):
+    monkeypatch.setattr(S, "_cypher", lambda q, ds: [{"b": i} for i in range(500)])
+    out = S.custom_cypher("MATCH (n) RETURN n.bodyId AS b LIMIT 500")
+    assert out.splitlines()[0] == "500 rows (showing at most 200):"
+    assert len(out.splitlines()) == 201
+    monkeypatch.setattr(S, "_cypher", lambda q, ds: [])
+    assert S.custom_cypher("RETURN 1") == "No results (0 rows)."
+
+
+def test_not_found_names_the_dataset(monkeypatch):
+    monkeypatch.setattr(S, "_cypher", lambda q, ds: [])
+    out = S.find_neurons("ZZZ", dataset="manc:v1.2.3")
+    assert "dataset=manc:v1.2.3" in out and "another dataset" in out
+
+
+def test_path_one_hop_and_half_two_hop_failed_raises(monkeypatch):
+    monkeypatch.setattr(S, "_cypher", _killer([S._TAG_1HOP, S._TAG_2HOP_IN]))
+    with pytest.raises(RuntimeError, match="No verdict"):
+        S.connection_path("A", "B")
+
+
+@pytest.mark.parametrize("call, msg", [
+    (lambda: S.neuron_connections("1", direction="UPSTREAM"), "direction="),
+    (lambda: S.common_partners("1,2", direction="up"), "direction="),
+    (lambda: S.connection_path("A", "B", by="bodyid"), "by="),
+    (lambda: S.connection_path("A", "B", max_hops=3), "max_hops="),
+    (lambda: S.find_neurons("EPG", limit=-1), "limit="),
+    (lambda: S.find_neurons("EPG", roi="EB\\u0060 = true) OR (true"), "backslashes"),
+])
+def test_invalid_arguments_are_named(monkeypatch, call, msg):
+    monkeypatch.setattr(S, "_cypher", lambda *a, **k: pytest.fail("must not query"))
+    assert msg in call()
+
+
+def test_null_roi_counts_do_not_crash(monkeypatch):
+    monkeypatch.setattr(S, "_cypher", lambda q, ds: [
+        {"type": "X", "instance": "X_R", "roiInfo": '{"EB": null, "PB": {"pre": null, "post": 5}}',
+         "pre": 1, "post": 5}])
+    out = S.neuron_rois("1")
+    assert "PB" in out and "post=    5" in out

@@ -39,9 +39,10 @@ def broken_network(monkeypatch):
 
     monkeypatch.setattr(S._S, "get", boom)
     monkeypatch.setattr(S._S, "post", boom)
-    S._CACHE.clear()
+    monkeypatch.setattr(S.time, "sleep", lambda s: None)
+    S._clear_cache()
     yield
-    S._CACHE.clear()
+    S._clear_cache()
 
 
 @pytest.mark.parametrize("call", [
@@ -66,3 +67,60 @@ def test_chado_failure_is_one_section(monkeypatch):
     out = S.split_availability("SS1")
     assert out.startswith("SS1 - AD VT1 / DBD VT2")
     assert "Chado lookup failed OSError: injected" in out
+
+
+@pytest.mark.parametrize("call, msg", [
+    (lambda: S.em_to_lm("11581", "manc", gender="male-ish"), "gender="),
+    (lambda: S.em_to_lm("11581", "manc", library="splt"), "library="),
+    (lambda: S.em_to_lm("11581", "manc", top=-1), "top="),
+    (lambda: S.batch_em_to_lm("11581", "manc", top=0), "top="),
+    (lambda: S.split_line_info("SS46709", area="Ventral"), "area="),
+    (lambda: S.split_line_info("../../config"), "not a driver line name"),
+    (lambda: S.lm_to_em("R68B06", max_images=0), "max_images="),
+    (lambda: S.lm_to_em("R68B06", dataset="nonsense"), "not a known alias"),
+    (lambda: S.rank_of_lines("11581", "manc", "R1", method="foo"), "cds or pppm"),
+])
+def test_invalid_filters_are_named_not_empty(monkeypatch, call, msg):
+    monkeypatch.setattr(S, "_meta", lambda *a, **k: pytest.fail("must not query"))
+    assert msg in call()
+
+
+def test_gender_aliases_normalise():
+    assert S._check(gender="Male")[0] == "m"
+    assert S._check(gender="F")[0] == "f"
+
+
+def test_fullwidth_digits_rejected():
+    assert "must be an integer" in S.resolve_body("１１５８１")
+
+
+def test_meta_cache_is_bounded(monkeypatch):
+    class R:
+        status_code = 200
+        def raise_for_status(self): pass
+        def json(self): return {}
+    monkeypatch.setattr(S, "_version", lambda: "v")
+    monkeypatch.setattr(S, "_get_retry", lambda *a, **k: R())
+    S._clear_cache()
+    for i in range(S._META_CACHE_MAX + 10):
+        S._meta(f"x/{i}.json")
+    assert len(S._META_CACHE) == S._META_CACHE_MAX
+    S._clear_cache()
+
+
+def test_filter_samples_before_ranking_lines():
+    rows = [
+        {"image": {"publishedName": "SS1", "gender": "f", "libraryName": "L"}, "normalizedScore": 45000},
+        {"image": {"publishedName": "SS1", "gender": "m", "libraryName": "L"}, "normalizedScore": 42000},
+    ]
+    out = S._dedupe_by_line(S._filter_samples(rows, "m", "all"), "normalizedScore", True)
+    assert [(x["image"]["publishedName"], x["normalizedScore"]) for x in out] == [("SS1", 42000)]
+
+
+def test_chado_exclusion_is_in_sql(monkeypatch):
+    calls = []
+    monkeypatch.setattr(S, "_resolve_hemidrivers",
+                        lambda line: ({"ad": "VT1", "dbd": "VT2", "genotype": "", "source": "x"}, ""))
+    monkeypatch.setattr(S, "_chado_stocks", lambda *n, exclude="", limit=20: calls.append((n, exclude)) or [])
+    S.split_availability("SS1")
+    assert (("VT1-p65.AD",), "GAL4.DBD") in calls and (("VT2-GAL4.DBD",), "p65.AD") in calls
