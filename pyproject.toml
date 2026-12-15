@@ -1,0 +1,39 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "fly-connectome-mcp"
+version = "0.1.0"
+description = "MCP servers for Drosophila connectomics: query neuPrint EM connectomes and NeuronBridge EM-to-light matches from an AI assistant"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["mcp", "drosophila", "connectome", "neuprint", "neuronbridge", "neuroscience", "split-gal4"]
+classifiers = [
+  "Intended Audience :: Science/Research",
+  "Topic :: Scientific/Engineering :: Bio-Informatics",
+  "Programming Language :: Python :: 3",
+]
+dependencies = [
+  "mcp>=1.2.0,<2",
+  "requests>=2.28",
+]
+
+[project.optional-dependencies]
+stocks = ["psycopg2-binary>=2.9"]
+test = ["pytest>=7"]
+
+[project.scripts]
+neuprint-mcp = "fly_connectome_mcp.neuprint:main"
+neuronbridge-mcp = "fly_connectome_mcp.neuronbridge:main"
+
+[project.urls]
+Repository = "https://github.com/earthmaker/fly-connectome-mcp"
+
+[tool.pytest.ini_options]
+markers = [
+  "live: calls the real neuPrint / NeuronBridge services (network; neuPrint also needs NEUPRINT_TOKEN)",
+]
+addopts = "-m 'not live'"
